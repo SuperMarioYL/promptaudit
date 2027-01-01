@@ -92,14 +92,23 @@ def filter_for(rules: Iterable[CompiledRule], ecosystem: str) -> list[CompiledRu
 
 
 def _read_corpus_text(corpus_path: Path | None) -> str:
-    if corpus_path is not None:
-        return Path(corpus_path).read_text(encoding="utf-8")
-    # Packaged corpus — works whether installed or run from a source checkout.
-    return (
-        resources.files("promptaudit.corpus")
-        .joinpath("seed_payloads.yaml")
-        .read_text(encoding="utf-8")
-    )
+    # An unreadable or non-UTF-8 corpus is operator input, not a crash: wrap the
+    # read so ``UnicodeDecodeError``/``OSError`` become a clean ``RuleError``
+    # (rendered as ``promptaudit: <message>`` + exit 2), matching the existing
+    # malformed-YAML path instead of escaping as a traceback with exit 1.
+    try:
+        if corpus_path is not None:
+            return Path(corpus_path).read_text(encoding="utf-8")
+        # Packaged corpus — works whether installed or run from a source checkout.
+        return (
+            resources.files("promptaudit.corpus")
+            .joinpath("seed_payloads.yaml")
+            .read_text(encoding="utf-8")
+        )
+    except (OSError, UnicodeDecodeError) as exc:
+        raise RuleError(
+            f"corpus is unreadable or not valid UTF-8: {exc}"
+        ) from exc
 
 
 def _compile_rule(entry: object, index: int) -> CompiledRule:

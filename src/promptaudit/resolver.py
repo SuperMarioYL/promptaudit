@@ -47,6 +47,86 @@ MAX_REGISTRY_JSON_BYTES = 4 * 1024 * 1024
 # point at the canonical repo (the old "supermario-leo" slug was a dead link).
 USER_AGENT = f"promptaudit/{_PA_VERSION} (+https://github.com/SuperMarioYL/promptaudit)"
 
+# Strict npm semver shape (X.Y.Z with optional prerelease/build identifiers).
+# Used both to recognise an exact version spec and to validate versions before
+# they become cache path components: an attacker-influenced dist-tag such as
+# ``../../../../outside/Documents`` must never reach the filesystem.
+_NPM_SEMVER_RE = re.compile(
+    r"^\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
+    r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$"
+)
+
+
+def _is_valid_npm_version(version: object) -> bool:
+    """True iff ``version`` is a safe, strict npm semver string."""
+    if not isinstance(version, str) or not version:
+        return False
+    return bool(_NPM_SEMVER_RE.match(version))
+
+
+def _is_valid_pypi_version(version: object) -> bool:
+    """True iff ``version`` is a safe PEP 440 version string."""
+    if not isinstance(version, str) or not version:
+        return False
+    if version in (".", "..") or any(ch in version for ch in ("/", "\\", "\x00")):
+        return False
+    try:
+        Version(version)
+    except Exception:
+        return False
+    return True
+
+
+def _is_valid_resolved_version(ecosystem: str, version: object) -> bool:
+    if ecosystem == "npm":
+        return _is_valid_npm_version(version)
+    if ecosystem == "pypi":
+        return _is_valid_pypi_version(version)
+    return (
+        isinstance(version, str)
+        and bool(version)
+        and version not in (".", "..")
+        and not any(ch in version for ch in ("/", "\\", "\x00"))
+    )
+
+
+def _encode_cache_name(name: str) -> str:
+    """Encode a package name as one injective, filesystem-safe path component.
+
+    The old ``name.replace("/", "__")`` slug was not injective: ``@a/b__c`` and
+    ``@a__b/c`` both mapped to ``@a__b__c``, so the second scoped package reused
+    the first's cache dir and was reported scanned-clean. Escaping ``_`` as
+    ``_u`` before ``/`` becomes ``__`` is uniquely decodable and leaves ordinary
+    names (``@babel/core`` -> ``@babel__core``) unchanged.
+    """
+    return name.replace("_", "_u").replace("/", "__")
+
+
+def _record_coverage_gap(
+    marker_skipped: list["MarkerSkipped"] | None,
+    skipped_seen: set[tuple[str, str]],
+    *,
+    name: str,
+    ecosystem: str,
+    marker: str,
+    via_path: tuple[str, ...],
+) -> None:
+    """Append a deduplicated ``MarkerSkipped`` when the caller collects gaps."""
+    if marker_skipped is None:
+        return
+    key = (name, marker)
+    if key in skipped_seen:
+        return
+    skipped_seen.add(key)
+    marker_skipped.append(
+        MarkerSkipped(
+            name=name,
+            ecosystem=ecosystem,
+            marker=marker,
+            via_path=tuple(via_path),
+        )
+    )
+
 
 @dataclass(frozen=True)
 class ResolvedPackage:
@@ -60,8 +140,36 @@ class ResolvedPackage:
     @property
     def cache_key(self) -> str:
         # Filesystem-safe, ecosystem-namespaced. PyPI canonicalises name.
-        norm = self.name.replace("/", "__")
-        return f"{self.ecosystem}/{norm}/{self.version}"
+        # Validate every component so a malformed/hostile name or version can
+        # never escape cache_root (path traversal), and encode the name
+        # injectively so distinct scoped npm packages get distinct dirs.
+        ecosystem = self.ecosystem
+        if (
+            not isinstance(ecosystem, str)
+            or not ecosystem
+            or ecosystem in (".", "..")
+            or any(ch in ecosystem for ch in ("/", "\\", "\x00"))
+        ):
+            raise ValueError(
+                f"unsafe cache path component (ecosystem): {ecosystem!r}"
+            )
+        if not _is_valid_resolved_version(ecosystem, self.version):
+            raise ValueError(
+                f"unsafe cache path component (version): {self.version!r}"
+            )
+        name = self.name
+        if (
+            not isinstance(name, str)
+            or not name
+            or name.startswith(("/", "\\"))
+            or "\\" in name
+            or "\x00" in name
+            or ".." in name
+            or any(part == "" for part in name.split("/"))
+        ):
+            raise ValueError(f"unsafe cache path component (name): {name!r}")
+        norm = _encode_cache_name(name)
+        return f"{ecosystem}/{norm}/{self.version}"
 
 
 @dataclass(frozen=True)
@@ -133,6 +241,20 @@ class _NpmRangeUnsatisfiable:
     __slots__ = ()
 
 
+class _NpmDepsUnavailable:
+    """Sentinel: the per-version npm doc fetch for the dependency walk failed.
+
+    ``_fetch_npm_dependencies`` returns ``{}`` for a package that declares no
+    dependencies (or whose ``dependencies`` field is non-dict), but a failed
+    registry-doc GET (timeout/5xx/non-200/oversized/unparseable) is a coverage
+    failure: returning ``{}`` silently truncated the transitive subtree and let
+    the CLI exit 0 with ``unscanned=[]``. The caller surfaces this sentinel as
+    ``npm_deps_unavailable:<name>@<version>`` through ``marker_skipped``.
+    """
+
+    __slots__ = ()
+
+
 def resolve(
     project_root: Path,
     *,
@@ -171,7 +293,7 @@ def resolve(
 
     if npm_lock.exists():
         found_manifest = True
-        for pkg in _resolve_npm_lockfile(npm_lock):
+        for pkg in _resolve_npm_lockfile(npm_lock, marker_skipped=marker_skipped):
             seen.setdefault((pkg.ecosystem, pkg.name, pkg.version), pkg)
     elif npm_pkg.exists():
         found_manifest = True
@@ -182,7 +304,9 @@ def resolve(
 
     if poetry_lock.exists():
         found_manifest = True
-        for pkg in _resolve_poetry_lock(poetry_lock):
+        for pkg in _resolve_poetry_lock(
+            poetry_lock, marker_skipped=marker_skipped
+        ):
             seen.setdefault((pkg.ecosystem, pkg.name, pkg.version), pkg)
     elif requirements.exists():
         found_manifest = True
@@ -261,7 +385,9 @@ def _platform_aliases(plat: str) -> tuple[str | None, str | None]:
 # ---------- npm ----------------------------------------------------------------
 
 
-def _resolve_npm_lockfile(lockfile: Path) -> Iterable[ResolvedPackage]:
+def _resolve_npm_lockfile(
+    lockfile: Path, *, marker_skipped: list[MarkerSkipped] | None = None
+) -> Iterable[ResolvedPackage]:
     """Walk an npm v1/v2/v3 package-lock.json.
 
     Lockfile v2/v3 use the top-level ``packages`` map keyed by node_modules
@@ -285,18 +411,28 @@ def _resolve_npm_lockfile(lockfile: Path) -> Iterable[ResolvedPackage]:
             raise ResolverError(
                 f"malformed JSON in {lockfile}: 'packages' must be an object"
             )
-        yield from _walk_lockfile_v2(packages, root_name)
+        yield from _walk_lockfile_v2(
+            packages, root_name, marker_skipped=marker_skipped
+        )
     elif "dependencies" in data:
         deps = data["dependencies"]
         if not isinstance(deps, dict):
             raise ResolverError(
                 f"malformed JSON in {lockfile}: 'dependencies' must be an object"
             )
-        yield from _walk_lockfile_v1(deps, parent_path=(root_name,))
+        yield from _walk_lockfile_v1(
+            deps, parent_path=(root_name,), marker_skipped=marker_skipped
+        )
     # else: empty lockfile, nothing to yield
 
 
-def _walk_lockfile_v2(packages: dict, root_name: str) -> Iterable[ResolvedPackage]:
+def _walk_lockfile_v2(
+    packages: dict,
+    root_name: str,
+    *,
+    marker_skipped: list[MarkerSkipped] | None = None,
+) -> Iterable[ResolvedPackage]:
+    skipped_seen: set[tuple[str, str]] = set()
     for path_key, meta in packages.items():
         if path_key == "":
             # The root project itself; not a dependency.
@@ -336,12 +472,29 @@ def _walk_lockfile_v2(packages: dict, root_name: str) -> Iterable[ResolvedPackag
         segments = [seg for seg in path_key.split("node_modules/") if seg]
         name = segments[-1].rstrip("/")
         via_path = (root_name, *(seg.rstrip("/") for seg in segments))
+        if not _is_valid_npm_version(version):
+            # A lockfile version that is not a safe semver (e.g. contains
+            # ``..`` or ``/``) must never become a cache path component; surface
+            # it as a per-package coverage gap instead of fetching it.
+            _record_coverage_gap(
+                marker_skipped,
+                skipped_seen,
+                name=name,
+                ecosystem="npm",
+                marker=f"invalid_version:{version}",
+                via_path=via_path,
+            )
+            continue
         yield ResolvedPackage(name=name, version=version, ecosystem="npm", via_path=via_path)
 
 
 def _walk_lockfile_v1(
-    deps: dict, parent_path: tuple[str, ...]
+    deps: dict,
+    parent_path: tuple[str, ...],
+    *,
+    marker_skipped: list[MarkerSkipped] | None = None,
 ) -> Iterable[ResolvedPackage]:
+    skipped_seen: set[tuple[str, str]] = set()
     for name, meta in deps.items():
         if not isinstance(meta, dict):
             # fix-malformed-manifest-shape-crash: a non-dict entry value
@@ -359,15 +512,28 @@ def _walk_lockfile_v1(
             continue
         version = meta.get("version")
         if version:
-            yield ResolvedPackage(
-                name=name,
-                version=version,
-                ecosystem="npm",
-                via_path=(*parent_path, name),
-            )
+            via_path = (*parent_path, name)
+            if not _is_valid_npm_version(version):
+                _record_coverage_gap(
+                    marker_skipped,
+                    skipped_seen,
+                    name=name,
+                    ecosystem="npm",
+                    marker=f"invalid_version:{version}",
+                    via_path=via_path,
+                )
+            else:
+                yield ResolvedPackage(
+                    name=name,
+                    version=version,
+                    ecosystem="npm",
+                    via_path=via_path,
+                )
         nested = meta.get("dependencies")
         if isinstance(nested, dict):
-            yield from _walk_lockfile_v1(nested, (*parent_path, name))
+            yield from _walk_lockfile_v1(
+                nested, (*parent_path, name), marker_skipped=marker_skipped
+            )
 
 
 def _resolve_npm_package_json(
@@ -381,14 +547,13 @@ def _resolve_npm_package_json(
     bounded; users without a lockfile get a best-effort tree.
 
     ``marker_skipped``, if supplied, is appended with a ``MarkerSkipped`` for
-    every dep that cannot be resolved to a fetchable version — a range spec
-    with NO satisfying published version (``range_unsatisfiable:<spec>``) or a
-    404/unreachable registry doc (``npm_doc_not_found``) — so the CLI surfaces
-    the coverage gap as an ``UnscannedPackage`` instead of vanishing the dep.
-    This mirrors PyPI's ``_walk_pypi`` (which threads ``marker_skipped`` for
-    marker- and pin-failure drops); the npm no-lockfile walk previously did
-    ``if not version: continue`` with no signal, silently dropping a yanked /
-    unpublished package (a supply-chain red flag) on the resolve-time 404 path.
+    every dep that cannot be resolved to a fetchable version: a non-registry
+    spec (``non_registry_spec:<spec>``), a range spec with NO satisfying
+    published version (``range_unsatisfiable:<spec>``), a 404/unreachable
+    registry doc (``npm_doc_not_found``), an invalid version string
+    (``invalid_version:<version>``), or a failed dependency-walk doc fetch
+    (``npm_deps_unavailable:<name>@<version>``) — so the CLI surfaces the
+    coverage gap as an ``UnscannedPackage`` instead of vanishing the dep.
     """
     data = _load_json(manifest)
     root_name = data.get("name", "<root>")
@@ -429,7 +594,19 @@ def _resolve_npm_package_json(
             continue
         if _is_non_registry_spec(spec):
             # workspace:/npm:/file:/git+/http(s) deps aren't fetchable from the
-            # registry by version — skip rather than 404 on a bogus "version".
+            # registry by version — skip rather than 404 on a bogus "version",
+            # but record the skipped dep as a coverage gap (like the sibling
+            # range_unsatisfiable / npm_doc_not_found branches) so it does not
+            # vanish from --json `unscanned`, where --fail-on-fetch-error can
+            # gate on it.
+            _record_coverage_gap(
+                marker_skipped,
+                skipped_seen,
+                name=name,
+                ecosystem="npm",
+                marker=f"non_registry_spec:{spec}",
+                via_path=(*via, name),
+            )
             continue
         version = _resolve_npm_dist_tag(session, name, spec)
         if isinstance(version, _NpmRangeUnsatisfiable):
@@ -470,6 +647,21 @@ def _resolve_npm_package_json(
                         )
                     )
             continue
+        if not _is_valid_npm_version(version):
+            # Validate BEFORE the (name, version) tuple is hashed / used: a
+            # dist-tag or crafted field can be an arbitrary value, and a
+            # non-safe-semver string (e.g. `../../../../outside/Documents`)
+            # must never become a cache path component or be fetched as a
+            # version. Surface it as a per-package coverage gap instead.
+            _record_coverage_gap(
+                marker_skipped,
+                skipped_seen,
+                name=name,
+                ecosystem="npm",
+                marker=f"invalid_version:{version}",
+                via_path=(*via, name),
+            )
+            continue
         if (name, version) in visited:
             continue
         visited.add((name, version))
@@ -477,11 +669,25 @@ def _resolve_npm_package_json(
             name=name, version=version, ecosystem="npm", via_path=(*via, name)
         )
         sub = _fetch_npm_dependencies(session, name, version)
+        if isinstance(sub, _NpmDepsUnavailable):
+            # The dependency-walk version-doc fetch failed (timeout/5xx/oversize/
+            # unparseable): the transitive subtree is unknown, not empty. Record
+            # a coverage gap instead of silently treating the package as
+            # dependency-free.
+            _record_coverage_gap(
+                marker_skipped,
+                skipped_seen,
+                name=name,
+                ecosystem="npm",
+                marker=f"npm_deps_unavailable:{name}@{version}",
+                via_path=(*via, name),
+            )
+            continue
         for sub_name, sub_spec in sub.items():
             queue.append((sub_name, sub_spec, (*via, name)))
 
 
-_EXACT_NPM_VERSION_RE = re.compile(r"^\d+\.\d+\.\d+(?:[-+].*)?$")
+_EXACT_NPM_VERSION_RE = _NPM_SEMVER_RE
 _NON_REGISTRY_PREFIXES = (
     "workspace:",
     "npm:",
@@ -752,12 +958,16 @@ def _npm_version_parts(body: str) -> tuple[int, int, int]:
 
 def _fetch_npm_dependencies(
     session: requests.Session, name: str, version: str
-) -> dict[str, str]:
+) -> "dict[str, str] | _NpmDepsUnavailable":
     doc = _get_registry_json(
         session, f"{NPM_REGISTRY}/{name}/{version}", MAX_REGISTRY_JSON_BYTES
     )
     if doc is None:
-        return {}
+        # The doc is unavailable (timeout/5xx/oversize/unparseable), NOT a
+        # package with no dependencies: signal the caller so it records an
+        # ``npm_deps_unavailable:<name>@<version>`` coverage gap instead of
+        # silently dropping the transitive subtree.
+        return _NpmDepsUnavailable()
     deps = doc.get("dependencies")
     if not isinstance(deps, dict):
         # fix-registry-nondict-dependencies-and-info (sibling site): a crafted /
@@ -776,9 +986,13 @@ def _fetch_npm_dependencies(
 # ---------- PyPI ---------------------------------------------------------------
 
 
-def _resolve_poetry_lock(lockfile: Path) -> Iterable[ResolvedPackage]:
+def _resolve_poetry_lock(
+    lockfile: Path, *, marker_skipped: list[MarkerSkipped] | None = None
+) -> Iterable[ResolvedPackage]:
     """Parse poetry.lock (TOML, stdlib tomllib in 3.11+)."""
     import tomllib  # stdlib in 3.11+
+
+    skipped_seen: set[tuple[str, str]] = set()
 
     try:
         with lockfile.open("rb") as fh:
@@ -833,18 +1047,31 @@ def _resolve_poetry_lock(lockfile: Path) -> Iterable[ResolvedPackage]:
                 f"malformed TOML in {lockfile.name}: 'name' must be a string, "
                 f"got {type(name).__name__}"
             )
+        canonical = canonicalize_name(name)
+        if not _is_valid_pypi_version(version):
+            _record_coverage_gap(
+                marker_skipped,
+                skipped_seen,
+                name=canonical,
+                ecosystem="pypi",
+                marker=f"invalid_version:{version}",
+                via_path=("<root>", canonical),
+            )
+            continue
         yield ResolvedPackage(
-            name=canonicalize_name(name),
+            name=canonical,
             version=str(version),
             ecosystem="pypi",
-            via_path=("<root>", canonicalize_name(name)),
+            via_path=("<root>", canonical),
         )
 
 
 _REQUIREMENTS_INCLUDE_OPTS = {
     "-r": "requirements",
+    "--requirement": "requirements",
     "--requirements": "requirements",
     "-c": "constraints",
+    "--constraint": "constraints",
     "--constraints": "constraints",
 }
 
@@ -935,7 +1162,10 @@ def _collect_requirements_deps(
     visited.add(real)
     base_dir = real.parent
     try:
-        raw_text = req_file.read_text(encoding="utf-8")
+        # ``utf-8-sig`` strips a leading UTF-8 BOM the way pip's auto_decode
+        # does; plain ``utf-8`` left the BOM glued to the first line, so the
+        # first pinned dep failed ``Requirement()`` and was silently dropped.
+        raw_text = req_file.read_text(encoding="utf-8-sig")
     except (OSError, UnicodeDecodeError) as exc:
         # fix-manifest-read-decode-parse-crash: an unreadable (permissions) or
         # undecodable (binary bytes) requirements file must hit the clean-error
@@ -993,17 +1223,56 @@ def _collect_requirements_deps(
         line = line.split("#", 1)[0].strip()
         if not line:
             continue
-        # Strip ``--hash`` / ``--hash=`` options (pip-compile /
-        # ``--require-hashes`` pinned output) so the PEP 508 name@spec parses
-        # — the hash tokens are not part of the requirement spec and break
-        # ``Requirement(line)``. Mirrors how ``--`` flag lines are already
-        # skipped above; extended to inline ``--hash`` tokens.
-        line = _strip_hash_options(line)
+        # Strip per-requirement pip options (``--no-binary :all:``,
+        # ``--only-binary=...``, ``--prefer-binary``, ``--pre``,
+        # ``--require-hashes``, ``--hash``, ``--global-option``,
+        # ``--config-settings``) so the PEP 508 name@spec parses. These tokens
+        # are valid pip requirement-file options but not PEP 508, so leaving
+        # them made ``Requirement(line)`` raise and the whole line vanish.
+        line = _strip_pip_options(line)
         if not line:
+            continue
+        first_token = line.split()[0]
+        if _is_non_registry_requirement(line):
+            # A bare direct URL or local wheel/sdist path is a valid pip
+            # requirement but not a registry name@version — record it as a
+            # coverage gap instead of silently dropping the line.
+            _record_coverage_gap(
+                marker_skipped,
+                skipped_seen,
+                name=first_token,
+                ecosystem="pypi",
+                marker=f"requirement_non_registry:{line}",
+                via_path=("<root>", first_token),
+            )
             continue
         try:
             req = Requirement(line)
         except Exception:
+            # An unparseable non-directive line is a coverage gap, not a silent
+            # drop: a requirements.txt containing only malformed lines must not
+            # exit 0 with "no dependencies resolved — nothing to scan".
+            _record_coverage_gap(
+                marker_skipped,
+                skipped_seen,
+                name=first_token,
+                ecosystem="pypi",
+                marker=f"requirement_unparsed:{line}",
+                via_path=("<root>", first_token),
+            )
+            continue
+        if req.url:
+            # PEP 508 direct reference (``name @ https://.../foo.whl``) names a
+            # non-registry source; auditing the registry latest instead would
+            # scan a package the project never installs. Surface as a gap.
+            _record_coverage_gap(
+                marker_skipped,
+                skipped_seen,
+                name=first_token,
+                ecosystem="pypi",
+                marker=f"requirement_non_registry:{line}",
+                via_path=("<root>", first_token),
+            )
             continue
         dep_name = canonicalize_name(req.name)
         if req.marker and not _marker_applies(req.marker, target_env):
@@ -1095,13 +1364,39 @@ def _join_continued_lines(text: str) -> str:
     return "\n".join(out)
 
 
-def _strip_hash_options(line: str) -> str:
-    """Remove ``--hash`` / ``--hash=`` options from a requirements line.
+_REQUIREMENT_VALUE_OPTS = frozenset(
+    {
+        "--hash",
+        "--no-binary",
+        "--only-binary",
+        "--global-option",
+        "--config-settings",
+    }
+)
+_REQUIREMENT_FLAG_OPTS = frozenset(
+    {"--prefer-binary", "--pre", "--require-hashes"}
+)
+_NON_REGISTRY_REQUIREMENT_PREFIXES = (
+    "http://",
+    "https://",
+    "file://",
+    "git+",
+    "hg+",
+    "svn+",
+    "bzr+",
+)
+_ARCHIVE_SUFFIXES = (".whl", ".tar.gz", ".zip", ".tar.bz2", ".tar.xz", ".tgz")
 
-    Handles both the ``--hash=sha256:...`` (equals) and ``--hash
-    sha256:...`` (space) forms pip emits under ``--require-hashes`` /
-    ``pip-compile``. The hash tokens are not valid PEP 508 and would make
-    ``Requirement(line)`` raise ``InvalidRequirement`` (dropping the dep).
+
+def _strip_pip_options(line: str) -> str:
+    """Remove pip per-requirement options from a requirements line.
+
+    Handles the value-taking options (``--hash``, ``--no-binary``,
+    ``--only-binary``, ``--global-option``, ``--config-settings``) in both
+    ``--opt=value`` and ``--opt value`` forms plus the boolean flags
+    (``--prefer-binary``, ``--pre``, ``--require-hashes``). None of these are
+    valid PEP 508, so leaving them made ``Requirement(line)`` raise
+    ``InvalidRequirement`` and the dep vanished silently.
     """
     out: list[str] = []
     skip_next = False
@@ -1109,15 +1404,33 @@ def _strip_hash_options(line: str) -> str:
         if skip_next:
             skip_next = False
             continue
-        if tok == "--hash":
-            # Space form: the NEXT token is the hash value.
+        if tok in _REQUIREMENT_VALUE_OPTS:
+            # Space form: the NEXT token is the option's value.
             skip_next = True
             continue
-        if tok.startswith("--hash="):
+        if tok in _REQUIREMENT_FLAG_OPTS:
+            continue
+        opt_name, sep, _ = tok.partition("=")
+        if sep and (opt_name in _REQUIREMENT_VALUE_OPTS or opt_name in _REQUIREMENT_FLAG_OPTS):
             # Equals form: the value is on the same token.
             continue
         out.append(tok)
     return " ".join(out)
+
+
+def _is_non_registry_requirement(line: str) -> bool:
+    """True for a bare direct URL or local wheel/sdist path requirement line."""
+    stripped = line.strip()
+    if not stripped:
+        return False
+    if stripped.lower().startswith(_NON_REGISTRY_REQUIREMENT_PREFIXES):
+        return True
+    first = stripped.split()[0]
+    if first.startswith(("./", "../", "/", "~", "\\")) or "\\" in first:
+        return True
+    if first.lower().endswith(_ARCHIVE_SUFFIXES):
+        return True
+    return False
 
 
 def _pyproject_has_project_deps(pyproject: Path) -> bool:
@@ -1368,6 +1681,19 @@ def _walk_pypi(
                             via_path=(*via, name),
                         )
                     )
+            continue
+        if not _is_valid_pypi_version(resolved_version):
+            # A malformed release doc's ``version`` (e.g. containing ``/`` or
+            # ``..``) must never become a cache path component; surface it as a
+            # per-package coverage gap instead of fetching it.
+            _record_coverage_gap(
+                marker_skipped,
+                skipped_seen,
+                name=name,
+                ecosystem="pypi",
+                marker=f"invalid_version:{resolved_version}",
+                via_path=(*via, name),
+            )
             continue
         key = (name, resolved_version)
         if key in visited:
