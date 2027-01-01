@@ -1019,10 +1019,11 @@ def test_npm_tarball_readme_extraction_is_lazy(monkeypatch):
 def test_npm_tarball_readme_extraction_bounded_when_readme_past_cap(monkeypatch):
     """fix-npm-tarball-readme-extraction-decompression-bomb (DoS bound): if the
     README sits PAST the member-count cap (a malicious tarball that buries the
-    README under a flood of filler), the extractor must give up (→ None →
-    empty_corpus unscanned) at the cap rather than decompress the whole bomb.
-    The old eager ``getmembers()`` path would have enumerated every member,
-    found the README, and returned it — decompressing the whole archive first."""
+    README under a flood of filler), the extractor must give up at the cap
+    rather than decompress the whole bomb. The old eager ``getmembers()`` path
+    would have enumerated every member, found the README, and returned it —
+    decompressing the whole archive first. v0.14.0 routes this fallback failure
+    as a dedicated error so ``_fetch_npm`` reports it as a coverage gap."""
     import gzip
     import io as _io
     import tarfile as _tar
@@ -1030,7 +1031,11 @@ def test_npm_tarball_readme_extraction_bounded_when_readme_past_cap(monkeypatch)
     import requests
 
     from promptaudit import fetcher
-    from promptaudit.fetcher import MAX_SDIST_MEMBERS, _extract_readme_from_tarball
+    from promptaudit.fetcher import (
+        MAX_SDIST_MEMBERS,
+        _extract_readme_from_tarball,
+        _ReadmeFetchFailed,
+    )
 
     readme = b"# my-lib\nREADME buried under a flood of filler.\n"
     raw = _io.BytesIO()
@@ -1063,16 +1068,10 @@ def test_npm_tarball_readme_extraction_bounded_when_readme_past_cap(monkeypatch)
     )
 
     session = requests.Session()
-    result = _extract_readme_from_tarball(
-        session, "https://example.test/buried-1.0.0.tgz"
-    )
-    # The cap fires before the buried README is reached → None (coverage gap),
-    # NOT the README text the old eager path would have returned.
-    assert result is None, (
-        "extractor must bail at the member-count cap when the README is buried "
-        "under more than MAX_SDIST_MEMBERS filler, rather than decompress the "
-        f"whole bomb; got {result!r}"
-    )
+    with pytest.raises(_ReadmeFetchFailed, match="member cap"):
+        _extract_readme_from_tarball(
+            session, "https://example.test/buried-1.0.0.tgz"
+        )
     assert getmembers_calls["n"] == 0, (
         "lazy path must not call eager getmembers(); called "
         f"{getmembers_calls['n']} time(s)"

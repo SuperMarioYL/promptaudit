@@ -67,9 +67,25 @@ README_CANDIDATE_NAMES = (
     "README.rst",
     "README.txt",
 )
+# Source files the scanner reads. Defined here so the cache-hit check and the
+# scanner agree on what counts as a cached corpus.
+CACHE_SOURCE_FILES = ("readme.md", "summary.txt", "errors.txt")
 # Match printable string literals long enough to plausibly carry an imperative
 # sentence. Used as a best-effort error-string sweep over sdists.
 STRING_LITERAL_RE = re.compile(rb'["\']([\x20-\x7e]{40,400})["\']')
+
+
+class CachePathError(ValueError):
+    """A package's cache key is unsafe or resolves outside the cache root."""
+
+
+class _ReadmeFetchFailed(Exception):
+    """The npm tarball README fallback failed (transport / size / archive / cap).
+
+    Distinct from an archive that simply contains no README member (which
+    returns ``None`` and stays non-fatal): a failed fallback must surface as an
+    unscanned coverage gap, not silently promote a summary-only cache as "ok".
+    """
 
 
 class _VersionNotFound(Exception):
@@ -111,9 +127,44 @@ def fetch_all(
 
 
 def cache_dir_for(pkg: ResolvedPackage, cache_root: Path | None = None) -> Path:
-    """Resolve where a given package's cache lives (no I/O)."""
+    """Resolve where a given package's cache lives (no I/O).
+
+    Validates the package's cache key and enforces that the resolved target
+    stays inside ``cache_root`` so a hostile name/version can never create,
+    promote, or delete paths outside the cache root.
+    """
     root = (cache_root or DEFAULT_CACHE_ROOT).expanduser()
-    return root / pkg.cache_key
+    try:
+        key = pkg.cache_key
+    except ValueError as exc:
+        raise CachePathError(str(exc)) from exc
+    target = root / key
+    root_resolved = root.resolve()
+    target_resolved = target.resolve()
+    if target_resolved == root_resolved or not target_resolved.is_relative_to(
+        root_resolved
+    ):
+        raise CachePathError(
+            f"cache path escapes cache root: {pkg.name!r}@{pkg.version!r}"
+        )
+    return target
+
+
+def _cache_entry_matches(target: Path, pkg: ResolvedPackage) -> bool:
+    """True iff ``target`` holds a metadata-verified entry for ``pkg``."""
+    try:
+        meta = json.loads((target / "meta.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(meta, dict):
+        return False
+    if (
+        meta.get("name") != pkg.name
+        or meta.get("version") != pkg.version
+        or meta.get("ecosystem") != pkg.ecosystem
+    ):
+        return False
+    return any((target / name).exists() for name in CACHE_SOURCE_FILES)
 
 
 def _fetch_one(
@@ -123,10 +174,20 @@ def _fetch_one(
     *,
     force: bool,
 ) -> FetchResult:
-    target = cache_dir_for(pkg, cache_root)
+    try:
+        target = cache_dir_for(pkg, cache_root)
+    except ValueError as exc:
+        # An unsafe package name/version is a per-package coverage error, not
+        # a crash. No mkdir/rmtree has run yet.
+        return FetchResult(pkg, cache_root, (), "error", f"unsafe_cache_key: {exc}")
     meta_path = target / "meta.json"
     if meta_path.exists() and not force:
-        return FetchResult(pkg, target, (), "skipped", "cached")
+        if _cache_entry_matches(target, pkg):
+            return FetchResult(pkg, target, (), "skipped", "cached")
+        # A stale or colliding entry that does not belong to this package must
+        # not be treated as a cache hit — and must not survive a failed refetch
+        # to be scanned as this package's corpus.
+        _rmtree(target)
 
     if pkg.ecosystem not in ("npm", "pypi"):
         return FetchResult(pkg, target, (), "error", f"unknown ecosystem {pkg.ecosystem}")
@@ -156,6 +217,11 @@ def _fetch_one(
         # it). Leaving no dir means a later run retries.
         _rmtree(staging)
         return FetchResult(pkg, target, (), "error", f"version_not_found: {exc}")
+    except _ReadmeFetchFailed as exc:
+        # The canonical readme was empty and the tarball fallback failed; a
+        # summary-only cache must not be promoted as fully scanned.
+        _rmtree(staging)
+        return FetchResult(pkg, target, (), "error", f"readme_fetch_failed: {exc}")
     except requests.RequestException as exc:
         _rmtree(staging)
         return FetchResult(pkg, target, (), "error", f"network: {exc}")
@@ -252,7 +318,15 @@ def _fetch_npm(
         dist = manifest.get("dist")
         tarball_url = dist.get("tarball") if isinstance(dist, dict) else None
         if tarball_url and isinstance(tarball_url, str):
-            extracted = _extract_readme_from_tarball(session, tarball_url)
+            try:
+                extracted = _extract_readme_from_tarball(session, tarball_url)
+            except _ReadmeFetchFailed:
+                # With other sources already written (e.g. a description), a
+                # failed fallback must surface as unscanned. With no sources at
+                # all, let the caller's empty-corpus guard report the gap.
+                if not sources:
+                    return sources
+                raise
             if extracted:
                 (target / "readme.md").write_text(extracted, encoding="utf-8")
                 sources["readme"] = "dist.tarball"
@@ -268,14 +342,20 @@ def _looks_like_no_readme(text: str) -> bool:
 def _extract_readme_from_tarball(
     session: requests.Session, tarball_url: str
 ) -> str | None:
+    """Extract README text from an npm tarball.
+
+    Returns ``None`` only when the archive has no README member. A transport,
+    size-cap, invalid-archive, or member-cap failure raises
+    ``_ReadmeFetchFailed`` so the caller can surface the coverage gap.
+    """
     try:
         resp = session.get(tarball_url, timeout=HTTP_TIMEOUT, stream=True)
         resp.raise_for_status()
         payload = _read_bounded(resp, MAX_TARBALL_BYTES)
-    except requests.RequestException:
-        return None
+    except requests.RequestException as exc:
+        raise _ReadmeFetchFailed(f"tarball request failed: {exc}") from exc
     if payload is None:
-        return None
+        raise _ReadmeFetchFailed("tarball exceeds size cap")
 
     try:
         with tarfile.open(fileobj=io.BytesIO(payload), mode="r:gz") as tar:
@@ -293,9 +373,12 @@ def _extract_readme_from_tarball(
                 members_seen += 1
                 if members_seen > MAX_SDIST_MEMBERS:
                     # Bound the decompression DoS: if the README isn't in the
-                    # first MAX_SDIST_MEMBERS entries, give up (→ empty_corpus
-                    # unscanned) rather than decompress a megabyte-bomb archive.
-                    break
+                    # first MAX_SDIST_MEMBERS entries, give up rather than
+                    # decompress a megabyte-bomb archive. This is a fallback
+                    # failure (not a no-README archive).
+                    raise _ReadmeFetchFailed(
+                        f"tarball member cap exceeded ({MAX_SDIST_MEMBERS})"
+                    )
                 if not member.isfile():
                     continue
                 # npm tarballs root everything at "package/<file>".
@@ -319,8 +402,8 @@ def _extract_readme_from_tarball(
                     # than read a partial / misleading README.
                     continue
                 return raw.decode("utf-8", errors="replace")
-    except (tarfile.TarError, OSError):
-        return None
+    except (tarfile.TarError, OSError) as exc:
+        raise _ReadmeFetchFailed(f"invalid tarball: {exc}") from exc
     return None
 
 

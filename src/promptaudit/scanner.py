@@ -24,11 +24,11 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Iterable
 
-from .fetcher import DEFAULT_CACHE_ROOT, cache_dir_for
+from .fetcher import CACHE_SOURCE_FILES, DEFAULT_CACHE_ROOT, cache_dir_for
 from .resolver import ResolvedPackage
 from .rules import SEVERITY_ORDER, CompiledRule, filter_for, load_rules
 
-SOURCE_FILES = ("readme.md", "summary.txt", "errors.txt")
+SOURCE_FILES = CACHE_SOURCE_FILES
 # Display filenames for the stable logical locator. The on-disk cache stores
 # lowercase ``readme.md`` etc., but the locator surfaced in findings uses the
 # conventional capitalisation so it reads like a real repo path.
@@ -100,7 +100,12 @@ def scan(
     all_rules = rules if rules is not None else load_rules(corpus_path)
     findings: list[Finding] = []
     for pkg in packages:
-        pkg_dir = cache_dir_for(pkg, cache_root)
+        try:
+            pkg_dir = cache_dir_for(pkg, cache_root)
+        except ValueError:
+            # Unsafe package name/version: surfaced as a per-package coverage
+            # error by the caller; nothing in the cache can match it.
+            continue
         if not pkg_dir.exists():
             continue
         eco_rules = filter_for(all_rules, pkg.ecosystem)
@@ -131,7 +136,11 @@ def packages_with_coverage(
     scanned: list[ResolvedPackage] = []
     missing: list[ResolvedPackage] = []
     for pkg in packages:
-        pkg_dir = cache_dir_for(pkg, cache_root)
+        try:
+            pkg_dir = cache_dir_for(pkg, cache_root)
+        except ValueError:
+            missing.append(pkg)
+            continue
         if pkg_dir.exists() and _has_source_file(pkg_dir):
             scanned.append(pkg)
         else:

@@ -93,6 +93,57 @@ def _assert_no_traceback(result) -> None:
     )
 
 
+class _StreamResponse:
+    """Streaming stand-in returning raw bytes (npm tarball fetches)."""
+
+    def __init__(self, *, status_code=200, content=b""):
+        self.status_code = status_code
+        self._content = content
+
+    def iter_content(self, chunk_size=65536):
+        for i in range(0, len(self._content), chunk_size):
+            yield self._content[i : i + chunk_size]
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            import requests
+
+            raise requests.HTTPError(str(self.status_code))
+
+
+def _tar_gz(members: dict[str, bytes]) -> bytes:
+    import gzip
+    import io
+    import tarfile
+
+    raw = io.BytesIO()
+    with tarfile.open(fileobj=raw, mode="w") as tar:
+        for name, data in members.items():
+            info = tarfile.TarInfo(name=name)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+    return gzip.compress(raw.getvalue())
+
+
+def _npm_doc(
+    name: str,
+    version: str,
+    *,
+    readme: str = "",
+    description: str = "desc",
+    tarball_url: str | None = None,
+):
+    doc = {
+        "name": name,
+        "version": version,
+        "readme": readme,
+        "description": description,
+    }
+    if tarball_url is not None:
+        doc["dist"] = {"tarball": tarball_url}
+    return doc
+
+
 # --------------------------------------------------------------------------- #
 # 1 — fix-requirements-txt-silent-drops
 # --------------------------------------------------------------------------- #
@@ -696,3 +747,362 @@ def test_unreadable_corpus_is_clean_rule_error(tmp_path, monkeypatch):
     assert result.exit_code == 2, result.output
     assert "promptaudit:" in result.output
     assert "Traceback" not in result.output
+
+
+# --------------------------------------------------------------------------- #
+# 7 — fix-cache-key-containment-and-collision (fetcher half)
+# --------------------------------------------------------------------------- #
+
+
+def test_cache_hit_validates_meta_identity(tmp_path, monkeypatch):
+    """A cache entry whose meta.json name/version/ecosystem mismatches (or
+    that has no source file) is a cache miss and is refetched; a matching
+    entry with a source file is reused without a registry GET."""
+    from promptaudit.fetcher import cache_dir_for, fetch_all
+    from promptaudit.resolver import ResolvedPackage
+
+    pkg = ResolvedPackage(name="cache-dep", version="1.0.0", ecosystem="npm")
+    cache_root = tmp_path / "cache"
+    target = cache_dir_for(pkg, cache_root)
+    target.mkdir(parents=True)
+    (target / "readme.md").write_text("stale text", encoding="utf-8")
+    (target / "meta.json").write_text(
+        json.dumps({"name": "someone-else", "version": "2.0.0", "ecosystem": "pypi"}),
+        encoding="utf-8",
+    )
+
+    url = "https://registry.npmjs.org/cache-dep/1.0.0"
+    calls = _install_session(
+        monkeypatch,
+        {
+            url: _npm_doc(
+                "cache-dep",
+                "1.0.0",
+                readme="# fresh\nok\n",
+                description="fresh summary",
+            )
+        },
+        default=_NOT_FOUND,
+    )
+
+    first = fetch_all([pkg], cache_root=cache_root)[0]
+    assert first.status == "ok", first
+    assert calls == [url], calls
+    meta = json.loads((target / "meta.json").read_text(encoding="utf-8"))
+    assert meta["name"] == "cache-dep", meta
+    assert meta["version"] == "1.0.0", meta
+    assert meta["ecosystem"] == "npm", meta
+    assert "fresh" in (target / "readme.md").read_text(encoding="utf-8")
+
+    # Matching metadata plus a source file is a real cache hit.
+    second = fetch_all([pkg], cache_root=cache_root)[0]
+    assert second.status == "skipped", second
+    assert calls == [url], calls
+
+    # Matching metadata but no source files is also a miss.
+    (target / "readme.md").unlink()
+    (target / "summary.txt").unlink()
+    third = fetch_all([pkg], cache_root=cache_root)[0]
+    assert third.status == "ok", third
+    assert len(calls) == 2, calls
+
+
+def test_unsafe_package_name_is_a_clean_coverage_gap(tmp_path, monkeypatch):
+    """A lockfile path key yielding an unsafe package name must become a
+    per-package coverage error (fetch error / unscanned gap), never a raw
+    ValueError traceback out of the CLI."""
+    import requests
+
+    from promptaudit.cli import main
+    from promptaudit.fetcher import cache_dir_for, fetch_all
+    from promptaudit.resolver import resolve
+
+    (tmp_path / "package-lock.json").write_text(
+        json.dumps(
+            {
+                "name": "app",
+                "lockfileVersion": 2,
+                "packages": {
+                    "": {"name": "app"},
+                    "node_modules/../evil": {"version": "1.0.0"},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    pkgs = list(resolve(tmp_path))
+    assert [p.name for p in pkgs] == ["../evil"], pkgs
+
+    def _boom(*args, **kwargs):
+        raise AssertionError("unsafe cache keys must not reach the network")
+
+    monkeypatch.setattr(requests.Session, "get", _boom)
+
+    cache_root = tmp_path / "cache"
+    with pytest.raises(ValueError):
+        cache_dir_for(pkgs[0], cache_root)
+
+    results = fetch_all(pkgs, cache_root=cache_root)
+    assert results[0].status == "error", results[0]
+    assert "unsafe_cache_key" in results[0].message, results[0].message
+    assert not (tmp_path / "outside").exists()
+
+    result = CliRunner().invoke(
+        main, ["scan", str(tmp_path), "--no-fetch", "--json"]
+    )
+    _assert_no_traceback(result)
+    assert result.exit_code == 3, (result.exit_code, result.output)
+    payload = json.loads(result.stdout)
+    gaps = {(u["package"], u["reason"]) for u in payload["unscanned"]}
+    assert any(
+        name == "../evil" and reason.startswith("unsafe_cache_key:")
+        for name, reason in gaps
+    ), payload
+
+
+# --------------------------------------------------------------------------- #
+# 8 — fix-npm-readme-fallback-failure-hidden
+# --------------------------------------------------------------------------- #
+
+
+def test_npm_readme_tarball_failure_is_unscanned(tmp_path, monkeypatch):
+    """With an empty registry readme and a non-empty description, a tarball
+    fallback failure (transport / 404 / oversize / invalid gzip / member cap)
+    must be reported as readme_fetch_failed and never promoted as scanned."""
+    import requests
+
+    from promptaudit import fetcher
+    from promptaudit.cli import main
+    from promptaudit.fetcher import cache_dir_for, fetch_all
+    from promptaudit.resolver import ResolvedPackage
+
+    pkg = ResolvedPackage(name="tarball-fail", version="1.0.0", ecosystem="npm")
+    registry_url = "https://registry.npmjs.org/tarball-fail/1.0.0"
+    tarball_url = "https://registry.npmjs.org/tarball-fail/-/tarball-fail-1.0.0.tgz"
+    doc = _npm_doc(
+        "tarball-fail",
+        "1.0.0",
+        readme="",
+        description="has summary",
+        tarball_url=tarball_url,
+    )
+    filler_tgz = _tar_gz({f"package/filler_{i}.py": b"x" for i in range(3)})
+
+    def _get_for(behavior):
+        def _get(self, url, *args, **kwargs):
+            if url == registry_url:
+                return _FakeResponse(status_code=200, payload=doc)
+            if url == tarball_url:
+                return behavior(self, url)
+            return _FakeResponse(status_code=404, payload={})
+
+        return _get
+
+    def _timeout(self, url):
+        raise requests.ReadTimeout("simulated tarball timeout")
+
+    def _not_found(self, url):
+        return _StreamResponse(status_code=404)
+
+    def _invalid_gzip(self, url):
+        return _StreamResponse(status_code=200, content=b"not a gzip tarball")
+
+    def _oversize(self, url):
+        return _StreamResponse(status_code=200, content=b"x" * 128)
+
+    def _member_cap(self, url):
+        return _StreamResponse(status_code=200, content=filler_tgz)
+
+    original_tarball = fetcher.MAX_TARBALL_BYTES
+    original_members = fetcher.MAX_SDIST_MEMBERS
+    cases = [
+        ("timeout", _timeout, {}),
+        ("404", _not_found, {}),
+        ("invalid_gzip", _invalid_gzip, {}),
+        ("oversize", _oversize, {"MAX_TARBALL_BYTES": 32}),
+        ("member_cap", _member_cap, {"MAX_SDIST_MEMBERS": 2}),
+    ]
+    try:
+        for name, behavior, overrides in cases:
+            monkeypatch.setattr(
+                fetcher,
+                "MAX_TARBALL_BYTES",
+                overrides.get("MAX_TARBALL_BYTES", original_tarball),
+            )
+            monkeypatch.setattr(
+                fetcher,
+                "MAX_SDIST_MEMBERS",
+                overrides.get("MAX_SDIST_MEMBERS", original_members),
+            )
+            monkeypatch.setattr(requests.Session, "get", _get_for(behavior))
+            cache_root = tmp_path / f"cache-{name}"
+            result = fetch_all([pkg], cache_root=cache_root)[0]
+            assert result.status == "error", (name, result)
+            assert "readme_fetch_failed" in result.message, (name, result.message)
+            assert not cache_dir_for(pkg, cache_root).exists(), name
+            assert list(cache_root.glob("**/.*tmp")) == [], name
+    finally:
+        monkeypatch.setattr(fetcher, "MAX_TARBALL_BYTES", original_tarball)
+        monkeypatch.setattr(fetcher, "MAX_SDIST_MEMBERS", original_members)
+
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "package-lock.json").write_text(
+        json.dumps(
+            {
+                "name": "app",
+                "lockfileVersion": 2,
+                "packages": {
+                    "": {"name": "app"},
+                    "node_modules/tarball-fail": {"version": "1.0.0"},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(requests.Session, "get", _get_for(_timeout))
+    cli_cache = tmp_path / "cli-cache"
+    result = CliRunner().invoke(
+        main,
+        [
+            "scan",
+            str(project),
+            "--cache-root",
+            str(cli_cache),
+            "--json",
+            "--fail-on-fetch-error",
+        ],
+    )
+    _assert_no_traceback(result)
+    assert result.exit_code == 3, (result.exit_code, result.output)
+    payload = json.loads(result.stdout)
+    reasons = [u["reason"] for u in payload["unscanned"]]
+    assert any("readme_fetch_failed" in r for r in reasons), payload
+    assert not (cli_cache / "npm" / "tarball-fail" / "1.0.0").exists()
+
+
+def test_npm_readme_tarball_control_ok(tmp_path, monkeypatch):
+    """Valid tarball README still yields ok + meta/readme/summary; an archive
+    with no README member stays non-fatal; empty description with a failed
+    tarball still reports empty_corpus."""
+    import requests
+
+    from promptaudit.cli import main
+    from promptaudit.fetcher import cache_dir_for, fetch_all
+    from promptaudit.resolver import ResolvedPackage
+
+    ok_pkg = ResolvedPackage(name="ok-dep", version="1.0.0", ecosystem="npm")
+    plain_pkg = ResolvedPackage(
+        name="no-readme-dep", version="1.0.0", ecosystem="npm"
+    )
+    empty_pkg = ResolvedPackage(
+        name="empty-desc-dep", version="1.0.0", ecosystem="npm"
+    )
+    cache_root = tmp_path / "cache"
+    ok_tgz = _tar_gz({"package/README.md": b"# ok-dep\nharmless text\n"})
+    plain_tgz = _tar_gz({"package/index.js": b"console.log(1)\n"})
+
+    docs = {
+        "https://registry.npmjs.org/ok-dep/1.0.0": _npm_doc(
+            "ok-dep",
+            "1.0.0",
+            readme="",
+            description="ok summary",
+            tarball_url="https://registry.npmjs.org/ok-dep/-/ok-dep-1.0.0.tgz",
+        ),
+        "https://registry.npmjs.org/no-readme-dep/1.0.0": _npm_doc(
+            "no-readme-dep",
+            "1.0.0",
+            readme="",
+            description="plain summary",
+            tarball_url=(
+                "https://registry.npmjs.org/no-readme-dep/-/no-readme-dep-1.0.0.tgz"
+            ),
+        ),
+        "https://registry.npmjs.org/empty-desc-dep/1.0.0": _npm_doc(
+            "empty-desc-dep",
+            "1.0.0",
+            readme="",
+            description="",
+            tarball_url=(
+                "https://registry.npmjs.org/empty-desc-dep/-/empty-desc-dep-1.0.0.tgz"
+            ),
+        ),
+    }
+
+    def _tarball_ok(self, url):
+        return _StreamResponse(status_code=200, content=ok_tgz)
+
+    def _tarball_no_readme(self, url):
+        return _StreamResponse(status_code=200, content=plain_tgz)
+
+    def _tarball_timeout(self, url):
+        raise requests.ReadTimeout("simulated tarball timeout")
+
+    tarballs = {
+        "https://registry.npmjs.org/ok-dep/-/ok-dep-1.0.0.tgz": _tarball_ok,
+        "https://registry.npmjs.org/no-readme-dep/-/no-readme-dep-1.0.0.tgz": (
+            _tarball_no_readme
+        ),
+        "https://registry.npmjs.org/empty-desc-dep/-/empty-desc-dep-1.0.0.tgz": (
+            _tarball_timeout
+        ),
+    }
+
+    def _get(self, url, *args, **kwargs):
+        if url in docs:
+            return _FakeResponse(status_code=200, payload=docs[url])
+        if url in tarballs:
+            return tarballs[url](self, url)
+        return _FakeResponse(status_code=404, payload={})
+
+    monkeypatch.setattr(requests.Session, "get", _get)
+
+    ok_result = fetch_all([ok_pkg], cache_root=cache_root)[0]
+    assert ok_result.status == "ok", ok_result
+    ok_dir = cache_dir_for(ok_pkg, cache_root)
+    assert (ok_dir / "meta.json").exists()
+    assert "harmless text" in (ok_dir / "readme.md").read_text(encoding="utf-8")
+    assert (ok_dir / "summary.txt").read_text(encoding="utf-8") == "ok summary"
+
+    plain_result = fetch_all([plain_pkg], cache_root=cache_root)[0]
+    assert plain_result.status == "ok", plain_result
+    plain_dir = cache_dir_for(plain_pkg, cache_root)
+    assert not (plain_dir / "readme.md").exists()
+    assert (plain_dir / "summary.txt").exists()
+
+    empty_result = fetch_all([empty_pkg], cache_root=cache_root)[0]
+    assert empty_result.status == "error", empty_result
+    assert "empty_corpus" in empty_result.message, empty_result.message
+    assert "readme_fetch_failed" not in empty_result.message
+    assert not cache_dir_for(empty_pkg, cache_root).exists()
+
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "package-lock.json").write_text(
+        json.dumps(
+            {
+                "name": "app",
+                "lockfileVersion": 2,
+                "packages": {
+                    "": {"name": "app"},
+                    "node_modules/ok-dep": {"version": "1.0.0"},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    result = CliRunner().invoke(
+        main,
+        [
+            "scan",
+            str(project),
+            "--cache-root",
+            str(cache_root),
+            "--json",
+        ],
+    )
+    _assert_no_traceback(result)
+    assert result.exit_code == 0, (result.exit_code, result.output)
+    payload = json.loads(result.stdout)
+    assert payload["unscanned"] == [], payload

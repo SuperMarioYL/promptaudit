@@ -4,6 +4,55 @@ All notable changes to PromptAudit are recorded here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.14.0] — 2027-01-02
+
+Correctness-fix release closing seven coverage-gap, path-safety and error-contract
+defect classes found by reading the shipped v0.13.0 source and reproducing each
+one against it. Each defect either let a dependency disappear from the report as
+if it had been scanned clean, or turned a hostile/malformed input into a crash or
+wrong path.
+
+### Fixed
+
+- **Requirements lines are no longer silently dropped.** `requirements.txt` was
+  decoded with plain UTF-8, leaving a BOM glued to the first pin, and a single
+  `except Exception: continue` discarded valid pip forms packaging could not
+  parse. Files are now decoded with `utf-8-sig`; pip per-line options
+  (`--no-binary`, `--only-binary`, `--prefer-binary`, `--pre`, `--require-hashes`,
+  `--hash`, `--global-option`, `--config-settings`) are stripped in both value
+  forms before parsing; bare direct URLs, local wheel/sdist paths and
+  `name @ url` references become `requirement_non_registry:*` coverage gaps; and
+  any remaining unparseable line becomes a `requirement_unparsed:*` gap instead
+  of vanishing. A file containing only such lines now reports its gap and exits
+  3 rather than "nothing to scan" exit 0.
+- **Pip's singular `--requirement` / `--constraint` long options are recognized.**
+  The include table knew only `-r`/`-c` and the plural long forms, so
+  `--requirement base.txt` fell through the directive skip and its deps vanished
+  with no marker. Both singular aliases now reuse the existing recursion and
+  `--constraint` gap paths.
+- **npm non-registry specs are coverage gaps.** `github:`, `git+`, `file:`,
+  `workspace:`, `link:`, `portal:`, tarball URLs, `user/repo` and `npm:` aliases
+  now record `non_registry_spec:<spec>` markers instead of a silent `continue`;
+  no registry GET or alias resolution is added.
+- **A failed npm dependency-walk document fetch is a coverage gap.** The walk
+  now distinguishes a package with no dependencies from a registry-doc failure
+  and records `npm_deps_unavailable:<name>@<version>` instead of silently
+  truncating the transitive subtree.
+- **Cache keys are injective and paths stay inside the cache root.** Resolved
+  npm/PyPI versions are validated before becoming path components, unsafe
+  package names/versions become per-package coverage errors instead of raw
+  tracebacks, scoped names use an injective encoding (`@a/b__c` and `@a__b/c` no
+  longer collide), `cache_dir_for` enforces resolved containment, and a cache hit
+  now requires matching `meta.json` identity plus at least one source file.
+- **A failed npm tarball README fallback is an unscanned error.** Transport,
+  oversize, invalid-archive and member-cap failures now raise instead of
+  collapsing to `None`, so a summary-only cache is no longer promoted as fully
+  scanned; an archive that genuinely has no README keeps the non-fatal path.
+- **An unreadable or non-UTF-8 `--corpus` catalog is a clean exit-2 error.**
+  Corpus reads now map `OSError`/`UnicodeDecodeError` to `RuleError` instead of
+  escaping as a raw traceback whose exit 1 collides with `scan`'s
+  critical-finding code.
+
 ## [0.13.0] — 2026-11-28
 
 Correctness-fix release closing five defect classes found by reading the shipped

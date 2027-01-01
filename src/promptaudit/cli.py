@@ -20,7 +20,7 @@ import click
 from rich.console import Console
 
 from . import __version__
-from .fetcher import DEFAULT_CACHE_ROOT, fetch_all
+from .fetcher import DEFAULT_CACHE_ROOT, cache_dir_for, fetch_all
 from .report import render_json, render_terminal
 from .resolver import MarkerSkipped, ResolverError, resolve
 from .rules import SEVERITY_ORDER, RuleError, load_rules
@@ -217,9 +217,14 @@ def scan_cmd(
     )
     unscanned: list[UnscannedPackage] = []
     for pkg in missing_pkgs:
-        reason = fetch_reasons.get(
-            (pkg.ecosystem, pkg.name, pkg.version), "no_cache"
-        )
+        reason = fetch_reasons.get((pkg.ecosystem, pkg.name, pkg.version))
+        if reason is None:
+            try:
+                cache_dir_for(pkg, cache_root)
+            except ValueError as exc:
+                reason = f"unsafe_cache_key: {exc}"
+            else:
+                reason = "no_cache"
         unscanned.append(
             UnscannedPackage(
                 package=pkg.name,
